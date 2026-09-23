@@ -17,7 +17,7 @@ from drf_spectacular.types import OpenApiTypes
 from .serializers import CustomTokenObtainPairSerializer, CustomTokenRefreshSerializer
 from .models import Group, Student, Resume, ParentReview, News, Category, Module, Manager, TutorProfile, Branch, Location, Employee
 from .serializers import (
-    GroupSerializer, StudentSerializer, ResumeSerializer,
+    GroupSerializer, StudentSerializer, ResumeSerializer, ResumeUpdateSerializer,
     ParentReviewSerializer, NewsSerializer, CategorySerializer,
     CategoryListSerializer, ModuleSerializer, ModuleListSerializer,
     BranchSerializer, LocationSerializer, EmployeeSerializer,
@@ -209,6 +209,11 @@ class StudentViewSet(viewsets.ReadOnlyModelViewSet):
 class ResumeViewSet(viewsets.ModelViewSet):
     serializer_class = ResumeSerializer
     pagination_class = StandardResultsSetPagination
+
+    def get_serializer_class(self):
+        if self.action in ('update', 'partial_update'):
+            return ResumeUpdateSerializer
+        return ResumeSerializer
 
     def get_permissions(self):
         if self.action in ['destroy', 'verify']:

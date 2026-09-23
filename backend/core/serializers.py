@@ -392,11 +392,12 @@ class ResumeSerializer(serializers.ModelSerializer):
     # На обновлении студента у резюме не меняем, поэтому поле не обязательное
     student_crm_id = serializers.CharField(write_only=True, required=False)
     student = serializers.PrimaryKeyRelatedField(read_only=True)
+    is_verified = serializers.BooleanField(required=False)
 
     class Meta:
         model = Resume
         fields = ["id", "student", "student_crm_id", "content", "is_verified", "created_at", "updated_at"]
-        read_only_fields = ["is_verified", "created_at", "updated_at", "student"]
+        read_only_fields = ["created_at", "updated_at", "student"]
 
     def validate_student_crm_id(self, value):
         """
@@ -437,6 +438,17 @@ class ResumeSerializer(serializers.ModelSerializer):
         # Привязку к студенту у существующего резюме не меняем
         validated_data.pop("student_crm_id", None)
         return super().update(instance, validated_data)
+
+
+class ResumeUpdateSerializer(serializers.ModelSerializer):
+    """Сериализатор для обновления резюме (PUT/PATCH) — только content и is_verified."""
+    student = serializers.PrimaryKeyRelatedField(read_only=True)
+    is_verified = serializers.BooleanField(required=False)
+
+    class Meta:
+        model = Resume
+        fields = ["id", "student", "content", "is_verified", "created_at", "updated_at"]
+        read_only_fields = ["created_at", "updated_at", "student"]
 
 
 class ParentReviewSerializer(serializers.ModelSerializer):

@@ -889,6 +889,18 @@ class ResumeScopeTestCase(TestCase):
         self.assertEqual(resume.content, "Новый")
         self.assertEqual(resume.student_id, self.own_student.id)
 
+    def test_update_can_change_is_verified(self):
+        resume = Resume.objects.create(student=self.own_student, content="Текст", is_verified=False)
+        self._auth("375291111111")
+        response = self.client.put(
+            f"/api/resumes/{resume.id}/",
+            {"content": "Текст", "is_verified": True},
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        resume.refresh_from_db()
+        self.assertTrue(resume.is_verified)
+
     def test_resume_requires_authentication(self):
         response = self.client.post(
             "/api/resumes/", {"student_crm_id": "own", "content": "x"}, format="json"

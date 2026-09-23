@@ -527,13 +527,13 @@ paths:
         content:
           application/json:
             schema:
-              $ref: '#/components/schemas/ResumeRequest'
+              $ref: '#/components/schemas/ResumeUpdateRequest'
           application/x-www-form-urlencoded:
             schema:
-              $ref: '#/components/schemas/ResumeRequest'
+              $ref: '#/components/schemas/ResumeUpdateRequest'
           multipart/form-data:
             schema:
-              $ref: '#/components/schemas/ResumeRequest'
+              $ref: '#/components/schemas/ResumeUpdateRequest'
         required: true
       security:
       - jwtAuth: []
@@ -559,13 +559,13 @@ paths:
         content:
           application/json:
             schema:
-              $ref: '#/components/schemas/PatchedResumeRequest'
+              $ref: '#/components/schemas/PatchedResumeUpdateRequest'
           application/x-www-form-urlencoded:
             schema:
-              $ref: '#/components/schemas/PatchedResumeRequest'
+              $ref: '#/components/schemas/PatchedResumeUpdateRequest'
           multipart/form-data:
             schema:
-              $ref: '#/components/schemas/PatchedResumeRequest'
+              $ref: '#/components/schemas/PatchedResumeUpdateRequest'
       security:
       - jwtAuth: []
       responses:
@@ -1027,6 +1027,16 @@ components:
           type: string
           minLength: 1
           title: Текст резюме
+    PatchedResumeUpdateRequest:
+      type: object
+      properties:
+        content:
+          type: string
+          minLength: 1
+          title: Текст резюме
+        is_verified:
+          type: boolean
+          title: Проверено
     Resume:
       type: object
       properties:
@@ -1041,7 +1051,6 @@ components:
           title: Текст резюме
         is_verified:
           type: boolean
-          readOnly: true
           title: Проверено
         created_at:
           type: string
@@ -1074,6 +1083,18 @@ components:
       required:
       - content
       - student_crm_id
+    ResumeUpdateRequest:
+      type: object
+      properties:
+        content:
+          type: string
+          minLength: 1
+          title: Текст резюме
+        is_verified:
+          type: boolean
+          title: Проверено
+      required:
+      - content
     Student:
       type: object
       properties:
