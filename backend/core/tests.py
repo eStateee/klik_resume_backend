@@ -1231,6 +1231,81 @@ class ThrottlingTestCase(TestCase):
         self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
 
 
+class LatestVerifiedResumeTestCase(TestCase):
+    """
+    Публичный эндпоинт последнего одобренного резюме для мини-приложения бота.
+    Отдаёт только проверенные резюме, самое свежее по дате создания.
+    """
+
+    URL = "/api/resumes/latest-verified/"
+
+    def setUp(self):
+        cache.clear()
+        self.branch = Branch.objects.create(name="Минск", branch_crm_id=1)
+        self.tutor = TutorProfile.objects.create(
+            tutor_name="Тьютор", phone_number="375291111111", branch=self.branch
+        )
+        self.group = Group.objects.create(
+            crm_group_id="g1", branch=self.branch, tutor=self.tutor, name="Группа"
+        )
+        self.student = Student.objects.create(
+            student_crm_id="s1", group=self.group, student_name="Студент", branch=self.branch
+        )
+        self.client = APIClient()
+
+    def tearDown(self):
+        cache.clear()
+
+    def _resume(self, content, is_verified, days_ago):
+        resume = Resume.objects.create(
+            student=self.student, content=content, is_verified=is_verified
+        )
+        # created_at — auto_now_add, поэтому дату выставляем отдельным update
+        Resume.objects.filter(pk=resume.pk).update(
+            created_at=timezone.now() - timedelta(days=days_ago)
+        )
+        return resume
+
+    def test_returns_latest_verified_without_auth(self):
+        self._resume("старое одобренное", True, days_ago=30)
+        self._resume("новое одобренное", True, days_ago=10)
+        self._resume("непроверенное", False, days_ago=1)
+
+        response = self.client.get(self.URL, {"student_crm_id": "s1"})
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data["content"], "новое одобренное")
+
+    def test_unverified_only_returns_404(self):
+        self._resume("непроверенное", False, days_ago=1)
+
+        response = self.client.get(self.URL, {"student_crm_id": "s1"})
+
+        self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
+        self.assertNotIn("content", response.data)
+
+    def test_unknown_student_returns_404(self):
+        response = self.client.get(self.URL, {"student_crm_id": "nope"})
+        self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
+
+    def test_missing_param_returns_400(self):
+        response = self.client.get(self.URL)
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_invalid_token_is_ignored(self):
+        # Эндпоинт без аутентификации: «битый» заголовок не должен давать 401
+        self._resume("одобренное", True, days_ago=1)
+        self.client.credentials(HTTP_AUTHORIZATION="Bearer invalid")
+
+        response = self.client.get(self.URL, {"student_crm_id": "s1"})
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+
+    def test_resume_list_still_requires_auth(self):
+        response = self.client.get("/api/resumes/")
+        self.assertEqual(response.status_code, status.HTTP_401_UNAUTHORIZED)
+
+
 class PhoneNormalizationTestCase(TestCase):
     """
     Телефон хранится только цифрами. Иначе менеджер, заведённый в админке

@@ -155,6 +155,8 @@ REST_FRAMEWORK = {
         'login': os.environ.get('THROTTLE_LOGIN', '10/min'),
         # Публичная отправка отзыва родителем.
         'review': os.environ.get('THROTTLE_REVIEW', '20/hour'),
+        # Публичное получение последнего одобренного резюме (мини-приложение бота).
+        'resume_public': os.environ.get('THROTTLE_RESUME_PUBLIC', '300/min'),
     },
     # За nginx REMOTE_ADDR — это адрес прокси, поэтому клиента для троттлинга
     # определяем по последнему адресу в X-Forwarded-For.

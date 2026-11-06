@@ -26,7 +26,7 @@ from .serializers import (
 )
 from .permissions import IsTutor, IsManager, IsSeniorTutorOrManager
 from .pagination import StandardResultsSetPagination
-from .throttling import LoginRateThrottle, ParentReviewCreateThrottle
+from .throttling import LoginRateThrottle, ParentReviewCreateThrottle, PublicResumeThrottle
 
 logger = logging.getLogger("core")
 
@@ -216,6 +216,9 @@ class ResumeViewSet(viewsets.ModelViewSet):
         return ResumeSerializer
 
     def get_permissions(self):
+        if self.action == 'latest_verified':
+            # Публичный эндпоинт для мини-приложения бота (см. latest_verified)
+            return [AllowAny()]
         if self.action in ['destroy', 'verify']:
             return [IsAuthenticated(), IsSeniorTutorOrManager()]
         return [IsAuthenticated()]
@@ -275,6 +278,61 @@ class ResumeViewSet(viewsets.ModelViewSet):
         qs = self.get_queryset().filter(student__student_crm_id=student_crm_id)
         serializer = self.get_serializer(qs, many=True)
         return Response(serializer.data)
+
+    @extend_schema(
+        summary="Последнее одобренное резюме студента (публично)",
+        description=(
+            "Возвращает текст последнего (по дате создания) проверенного резюме "
+            "студента по его CRM ID. Используется мини-приложением Telegram-бота, "
+            "поэтому доступен **без авторизации**; частота запросов ограничена "
+            "(`THROTTLE_RESUME_PUBLIC`).\n\n"
+            "Непроверенные резюме не возвращаются никогда. Если проверенного "
+            "резюме нет — 404."
+        ),
+        parameters=[
+            OpenApiParameter(
+                name="student_crm_id",
+                type=OpenApiTypes.STR,
+                location=OpenApiParameter.QUERY,
+                required=True,
+                description="CRM ID студента",
+            ),
+        ],
+        responses={200: OpenApiTypes.OBJECT, 400: OpenApiTypes.OBJECT, 404: OpenApiTypes.OBJECT},
+    )
+    @action(
+        detail=False,
+        methods=['get'],
+        url_path='latest-verified',
+        permission_classes=[AllowAny],
+        authentication_classes=[],
+        throttle_classes=[PublicResumeThrottle],
+    )
+    def latest_verified(self, request):
+        student_crm_id = request.query_params.get('student_crm_id', '').strip()
+        if not student_crm_id:
+            return Response(
+                {"detail": "Параметр student_crm_id обязателен."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        resume = (
+            Resume.objects
+            .filter(student__student_crm_id=student_crm_id, is_verified=True)
+            .order_by('-created_at', '-id')
+            .first()
+        )
+        if resume is None:
+            return Response(
+                {"detail": "Проверенное резюме не найдено."},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
+        return Response({
+            "content": resume.content,
+            "created_at": resume.created_at,
+            "updated_at": resume.updated_at,
+        })
 
     @action(detail=True, methods=['post'])
     def verify(self, request, pk=None):

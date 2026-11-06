@@ -23,3 +23,17 @@ class ParentReviewCreateThrottle(AnonRateThrottle):
     """
 
     scope = "review"
+
+
+class PublicResumeThrottle(AnonRateThrottle):
+    """
+    Ограничение частоты запросов к публичному эндпоинту последнего
+    одобренного резюме.
+
+    Эндпоинт вызывает веб-сервис Telegram-бота при открытии карточки ребёнка
+    в мини-приложении, поэтому все запросы приходят с одного IP — лимит должен
+    быть заметно выше, чем у отзывов. Лимит задаётся настройкой
+    DEFAULT_THROTTLE_RATES['resume_public'] (переменная THROTTLE_RESUME_PUBLIC).
+    """
+
+    scope = "resume_public"
