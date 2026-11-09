@@ -1,5 +1,6 @@
 import requests
 from typing import Optional, Dict, Any
+from datetime import datetime, date
 from django.conf import settings
 from core.models import TutorProfile
 from django.core.cache import cache
@@ -278,6 +279,7 @@ def get_group_clients_from_crm(group_id: str, branch: str = None) -> Optional[Di
         cgi_url = f"{settings.CRM_API_URL}/v2api/{branch}/cgi/index"
         customer_ids = []
         page = 0
+        today = date.today()
 
         while True:
             logger.debug(f"Запрос cgi/index: страница {page}, группа {group_id}")
@@ -292,7 +294,23 @@ def get_group_clients_from_crm(group_id: str, branch: str = None) -> Optional[Di
             if not items:
                 break
 
-            customer_ids.extend([item["customer_id"] for item in items])
+            for item in items:
+                e_date_str = item.get("e_date")
+                if e_date_str:
+                    e_date_parsed = None
+                    for fmt in ("%d.%m.%Y", "%Y-%m-%d"):
+                        try:
+                            e_date_parsed = datetime.strptime(e_date_str, fmt).date()
+                            break
+                        except ValueError:
+                            continue
+                    if e_date_parsed and e_date_parsed < today:
+                        logger.debug(
+                            f"Пропуск клиента {item['customer_id']} в группе {group_id}: "
+                            f"e_date={e_date_str} просрочена"
+                        )
+                        continue
+                customer_ids.append(item["customer_id"])
 
             total = cgi_result.get("total", 0)
             page += 1
