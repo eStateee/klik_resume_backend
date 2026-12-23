@@ -3,11 +3,15 @@ import logging
 from rest_framework_simplejwt.views import TokenObtainPairView, TokenRefreshView
 from rest_framework import viewsets, status
 from rest_framework.exceptions import ValidationError
+# Вариант из DRF: нечисловой id даёт 404, а не 500
+from rest_framework.generics import get_object_or_404
+from rest_framework.parsers import JSONParser
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.decorators import action
 from rest_framework.response import Response
 from rest_framework.views import APIView
 from django.conf import settings
+from django.db import transaction
 from django.db.models import Count, Q, Subquery, OuterRef
 from django.db.models.functions import Coalesce
 from django.http import FileResponse, HttpResponseRedirect
@@ -15,18 +19,22 @@ from drf_spectacular.utils import extend_schema, OpenApiParameter
 from drf_spectacular.types import OpenApiTypes
 
 from .serializers import CustomTokenObtainPairSerializer, CustomTokenRefreshSerializer
-from .models import Group, Student, Resume, ParentReview, News, Category, Module, Manager, TutorProfile, Branch, Location, Employee
+from .models import Group, Student, Resume, ParentReview, News, Category, Module, Manager, TutorProfile, Branch, Location, Employee, MarketOrder
 from .serializers import (
     GroupSerializer, StudentSerializer, ResumeSerializer, ResumeUpdateSerializer,
     ParentReviewSerializer, NewsSerializer, CategorySerializer,
     CategoryListSerializer, ModuleSerializer, ModuleListSerializer,
     BranchSerializer, LocationSerializer, EmployeeSerializer,
+    GroupOrdersSerializer, MarketOrderSerializer, MarketOrderIssueSerializer,
+    MarketCommentSerializer, MarketCommentResponseSerializer,
+    IntegrationOrderSerializer, IntegrationOrderResultSerializer,
     accessible_module_ids, annotate_student_flags, generate_presigned_url,
-    is_privileged_viewer, resolve_viewer
+    is_privileged_viewer, market_students, resolve_viewer, visible_groups
 )
-from .permissions import IsTutor, IsManager, IsSeniorTutorOrManager
+from .permissions import HasServiceToken, IsTutor, IsManager, IsSeniorTutorOrManager
 from .pagination import StandardResultsSetPagination
-from .throttling import LoginRateThrottle, ParentReviewCreateThrottle, PublicResumeThrottle
+from .throttling import LoginRateThrottle, ParentReviewCreateThrottle, PublicResumeThrottle, IntegrationThrottle
+from .services import market
 
 logger = logging.getLogger("core")
 
@@ -93,24 +101,11 @@ class GroupViewSet(viewsets.ReadOnlyModelViewSet):
     pagination_class = StandardResultsSetPagination
 
     def get_queryset(self):
-        auth = self.request.auth
-        if not auth:
-            return Group.objects.none()
-            
-        role = auth.get('role')
-        user_id = auth.get('user_id')
-        branch_id = auth.get('branch_id')
-        is_senior = auth.get('is_senior')
-        
-        qs = Group.objects.none()
-        
-        if is_senior:
-            qs = Group.objects.all()
-        elif role == 'tutor':
-            qs = Group.objects.filter(tutor_id=user_id)
-        elif role == 'manager':
-            qs = Group.objects.filter(branch_id=branch_id)
-        
+        qs = visible_groups(self.request)
+        if getattr(self, 'swagger_fake_view', False):
+            # Генерация схемы не должна требовать базы (текущая волна — запрос)
+            return qs
+
         # Подзапрос: кол-во студентов, у которых есть резюме и ВСЕ они проверены.
         # Условие resumes__isnull=False обязательно: без него студент с
         # is_added=True и без резюме тоже попадал в «проверенные», хотя
@@ -128,7 +123,7 @@ class GroupViewSet(viewsets.ReadOnlyModelViewSet):
             .values('cnt')
         )
 
-        return qs.annotate(
+        return market.annotate_group_order_counts(qs).annotate(
             total_students=Count('students', distinct=True),
             resumes_written_count=Count('students', filter=Q(students__is_added=True), distinct=True),
             resumes_verified_count=Coalesce(Subquery(verified_subq), 0),
@@ -138,6 +133,9 @@ class GroupViewSet(viewsets.ReadOnlyModelViewSet):
         summary="Получить список групп",
         description=(
             "Возвращает список групп с поддержкой пагинации.\n\n"
+            "`orders_total_count` — сколько детей группы имеют заказы KLiKмаркета, "
+            "`orders_issued_count` — скольким из них выданы все заказы. "
+            "Состав тот же, что в `GET /api/groups/{id}/orders/`.\n\n"
             "**Правила доступа:**\n"
             "- **Старший тьютор / Старший менеджер:** видит ВСЕ группы.\n"
             "- **Менеджер:** видит группы только своего филиала.\n"
@@ -158,6 +156,23 @@ class GroupViewSet(viewsets.ReadOnlyModelViewSet):
         students = annotate_student_flags(group.students.select_related('group__location'))
         serializer = StudentSerializer(students, many=True, context=self.get_serializer_context())
         return Response(serializer.data)
+
+    @extend_schema(
+        summary="Получить заказы KLiKмаркета детей группы",
+        description=(
+            "Один элемент на ребёнка, по ФИО; заказы внутри — по дате. Дети без "
+            "заказов не возвращаются, пагинации нет.\n\n"
+            "**Какие заказы видны:** неотменённые, если заказ ещё не выдан, "
+            "оформлен в текущей волне маркета или выдан во время текущей волны. "
+            "Пока волн нет — все неотменённые.\n\n"
+            "**Правила доступа** — те же, что у групп; чужая группа — 404."
+        ),
+        responses={200: GroupOrdersSerializer(many=True)},
+    )
+    @action(detail=True, methods=['get'], pagination_class=None)
+    def orders(self, request, pk=None):
+        rows = market.group_order_rows(self.get_object())
+        return Response(GroupOrdersSerializer(rows, many=True).data)
 
 
 class StudentViewSet(viewsets.ReadOnlyModelViewSet):
@@ -204,6 +219,113 @@ class StudentViewSet(viewsets.ReadOnlyModelViewSet):
         qs = self.get_queryset()
         serializer = self.get_serializer(qs, many=True)
         return Response(serializer.data)
+
+    @extend_schema(
+        summary="Записать комментарий к заказам ребёнка",
+        description=(
+            "Один комментарий на ребёнка, до 1000 символов; пустая строка стирает "
+            "его. `id` — поле `student` из `GET /api/groups/{id}/orders/`.\n\n"
+            "**Правила доступа:** старшие — любой ученик; менеджер — ученики и "
+            "группы своего филиала; тьютор — ученики своих групп. Чужой — 404."
+        ),
+        request=MarketCommentSerializer,
+        responses={200: MarketCommentResponseSerializer},
+    )
+    @action(detail=True, methods=['patch'], url_path='order-comment', parser_classes=[JSONParser])
+    def order_comment(self, request, pk=None):
+        student = get_object_or_404(market_students(request), pk=pk)
+        serializer = MarketCommentSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        comment = market.save_comment(
+            student.student_crm_id, serializer.validated_data['comment'], request.user
+        )
+        return Response({"student": student.pk, "comment": comment.text})
+
+
+class MarketOrderViewSet(viewsets.GenericViewSet):
+    """PATCH /api/orders/{id}/ — отметить или снять выдачу заказа KLiKмаркета."""
+    # Отменённый заказ для сотрудника не существует — на него вернётся 404
+    queryset = MarketOrder.objects.filter(is_cancelled=False)
+    serializer_class = MarketOrderSerializer
+    permission_classes = [IsAuthenticated]
+    parser_classes = [JSONParser]
+    lookup_value_regex = r'\d+'
+
+    def get_queryset(self):
+        return super().get_queryset().filter(
+            student_crm_id__in=market_students(self.request).order_by().values('student_crm_id')
+        )
+
+    @extend_schema(
+        summary="Отметить или снять выдачу заказа",
+        description=(
+            "Принимает только `is_issued`; остальные поля игнорируются. Дату выдачи "
+            "и сотрудника платформа записывает сама, при снятии отметки они "
+            "очищаются. Повторная отметка дату не сдвигает.\n\n"
+            "**Правила доступа:** старшие — любой заказ; менеджер — ученики и "
+            "группы своего филиала; тьютор — ученики своих групп. Чужой или "
+            "отменённый заказ — 404."
+        ),
+        request=MarketOrderIssueSerializer,
+        responses={200: MarketOrderSerializer},
+    )
+    def partial_update(self, request, pk=None):
+        serializer = MarketOrderIssueSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        with transaction.atomic():
+            # Блокировка: одновременная отметка не сдвинет issued_at,
+            # а пришедшая от бота отмена не потеряется
+            order = get_object_or_404(self.get_queryset().select_for_update(), pk=pk)
+            market.set_order_issued(order, serializer.validated_data['is_issued'], request.user)
+        return Response(self.get_serializer(order).data)
+
+
+class IntegrationOrderView(APIView):
+    """
+    PUT /api/integration/orders/{external_id}/ — приём заказа от веб-сервиса бота.
+    Закрыт сервисным токеном, а не JWT: у бота нет учётной записи сотрудника.
+    """
+    authentication_classes = []
+    permission_classes = [HasServiceToken]
+    throttle_classes = [IntegrationThrottle]
+    parser_classes = [JSONParser]
+
+    @extend_schema(
+        summary="Принять заказ KLiKмаркета от бота",
+        description=(
+            "Служебный эндпоинт: бот всегда присылает заказ целиком, состав "
+            "заменяется полностью, статус выдачи сохраняется. Ревизия не новее "
+            "сохранённой ничего не меняет (`result` = `ignored`).\n\n"
+            "Требует заголовок `X-Service-Token` (`BOT_SERVICE_TOKEN`), JWT не нужен; "
+            "неверный или не заданный на платформе токен — 403. Частота ограничена "
+            "(`THROTTLE_INTEGRATION`). Ученика с таким CRM ID может ещё не быть: "
+            "заказ появится в группе после синхронизации."
+        ),
+        parameters=[
+            OpenApiParameter(
+                name="X-Service-Token",
+                type=OpenApiTypes.STR,
+                location=OpenApiParameter.HEADER,
+                required=True,
+                description="Общий секрет платформы и бота",
+            ),
+        ],
+        request=IntegrationOrderSerializer,
+        responses={
+            200: IntegrationOrderResultSerializer,
+            201: IntegrationOrderResultSerializer,
+            400: OpenApiTypes.OBJECT,
+            403: OpenApiTypes.OBJECT,
+        },
+    )
+    def put(self, request, external_id):
+        serializer = IntegrationOrderSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        order, result = market.upsert_order(external_id, serializer.validated_data)
+        return Response(
+            {"external_id": order.external_id, "revision": order.revision, "result": result},
+            status=status.HTTP_201_CREATED if result == market.ORDER_CREATED else status.HTTP_200_OK,
+        )
 
 
 class ResumeViewSet(viewsets.ModelViewSet):

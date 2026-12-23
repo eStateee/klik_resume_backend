@@ -29,6 +29,8 @@ from .models import (
     Lesson,
     Location,
     Manager,
+    MarketOrder,
+    MarketOrderItem,
     Module,
     News,
     ParentReview,
@@ -46,6 +48,8 @@ logger = logging.getLogger("core")
 REVIEW_FRESHNESS_DAYS = 60
 # Ограничение длины публично отправляемого отзыва родителя
 PARENT_REVIEW_MAX_LENGTH = 5000
+# Ограничение длины комментария к заказам маркета
+MARKET_COMMENT_MAX_LENGTH = 1000
 
 
 # ---------------------------------------------------------------------------
@@ -297,6 +301,42 @@ def visible_students(request):
     return Student.objects.none()
 
 
+def visible_groups(request):
+    """
+    Queryset групп, доступных владельцу токена: старшие видят все группы,
+    менеджер — группы своего филиала, тьютор — свои группы.
+    """
+    auth = getattr(request, "auth", None) if request is not None else None
+    if not auth:
+        return Group.objects.none()
+
+    if auth.get("is_senior"):
+        return Group.objects.all()
+
+    role = auth.get("role")
+    if role == "tutor":
+        return Group.objects.filter(tutor_id=auth.get("user_id"))
+    if role == "manager":
+        return Group.objects.filter(branch_id=auth.get("branch_id"))
+
+    return Group.objects.none()
+
+
+def market_students(request):
+    """
+    Студенты, чьи заказы маркета доступны владельцу токена: visible_students
+    плюс все дети видимых ему групп.
+
+    Второе условие нужно менеджеру: филиал ученика берётся из CRM и может не
+    совпадать с филиалом группы. Такой ребёнок попадает в список и счётчик
+    группы, и без этого условия отметить ему выдачу было бы нельзя (404).
+    """
+    return Student.objects.filter(
+        Q(pk__in=visible_students(request).order_by().values("pk"))
+        | Q(group__in=visible_groups(request).order_by().values("pk"))
+    )
+
+
 def annotate_student_flags(queryset):
     """
     Добавляет к queryset студентов счётчики для полей is_verified и
@@ -329,12 +369,19 @@ class GroupSerializer(serializers.ModelSerializer):
     total_students = serializers.IntegerField(read_only=True)
     resumes_written_count = serializers.IntegerField(read_only=True)
     resumes_verified_count = serializers.IntegerField(read_only=True)
+    orders_total_count = serializers.IntegerField(
+        read_only=True, help_text="Сколько детей группы имеют заказы маркета"
+    )
+    orders_issued_count = serializers.IntegerField(
+        read_only=True, help_text="Скольким из них выданы все заказы"
+    )
 
     class Meta:
         model = Group
         fields = [
             "id", "crm_group_id", "name", "location", "branch", "tutor",
-            "total_students", "resumes_written_count", "resumes_verified_count"
+            "total_students", "resumes_written_count", "resumes_verified_count",
+            "orders_total_count", "orders_issued_count",
         ]
 
 
@@ -660,3 +707,86 @@ class EmployeeSerializer(serializers.ModelSerializer):
         if request is not None:
             return request.build_absolute_uri(url)
         return url
+
+
+# ---------------------------------------------------------------------------
+# Заказы KLiKмаркета
+# ---------------------------------------------------------------------------
+
+
+class MarketOrderItemSerializer(serializers.ModelSerializer):
+    total_price = serializers.IntegerField(read_only=True)
+
+    class Meta:
+        model = MarketOrderItem
+        fields = ["product_name", "quantity", "price", "total_price"]
+
+
+class MarketOrderSerializer(serializers.ModelSerializer):
+    items = MarketOrderItemSerializer(many=True, read_only=True)
+
+    class Meta:
+        model = MarketOrder
+        fields = ["id", "ordered_at", "total_sum", "is_issued", "issued_at", "items"]
+        read_only_fields = fields
+
+
+class GroupOrdersSerializer(serializers.Serializer):
+    """Заказы одного ребёнка на странице группы (см. services.market.group_order_rows)."""
+
+    student = serializers.IntegerField()
+    student_crm_id = serializers.CharField()
+    student_name = serializers.CharField()
+    total_sum = serializers.IntegerField()
+    is_issued = serializers.BooleanField()
+    comment = serializers.CharField(allow_blank=True)
+    orders = MarketOrderSerializer(many=True)
+
+
+class MarketOrderIssueSerializer(serializers.Serializer):
+    is_issued = serializers.BooleanField()
+
+
+class MarketCommentSerializer(serializers.Serializer):
+    comment = serializers.CharField(allow_blank=True, max_length=MARKET_COMMENT_MAX_LENGTH)
+
+
+class MarketCommentResponseSerializer(serializers.Serializer):
+    student = serializers.IntegerField()
+    comment = serializers.CharField(allow_blank=True)
+
+
+# Верхние границы полей в PostgreSQL: без проверки слишком большое число
+# доходило бы до базы и давало 500 вместо 400.
+MAX_INTEGER = 2**31 - 1
+MAX_BIG_INTEGER = 2**63 - 1
+
+
+class IntegrationOrderItemSerializer(serializers.Serializer):
+    product_name = serializers.CharField(max_length=255)
+    quantity = serializers.IntegerField(min_value=1, max_value=MAX_INTEGER)
+    price = serializers.IntegerField(min_value=0, max_value=MAX_INTEGER)
+
+
+class IntegrationOrderSerializer(serializers.Serializer):
+    """Заказ в том виде, в котором его присылает бот. Сумму платформа считает сама."""
+
+    revision = serializers.IntegerField(min_value=0, max_value=MAX_BIG_INTEGER)
+    bot_order_id = serializers.IntegerField(min_value=0, max_value=MAX_BIG_INTEGER)
+    student_crm_id = serializers.CharField(max_length=100)
+    # В боте имя клиента может быть не заполнено
+    student_name = serializers.CharField(max_length=255, allow_blank=True)
+    ordered_at = serializers.DateTimeField()
+    is_cancelled = serializers.BooleanField()
+    items = IntegrationOrderItemSerializer(many=True)
+
+    def validate_items(self, items):
+        if sum(item["quantity"] * item["price"] for item in items) > MAX_BIG_INTEGER:
+            raise serializers.ValidationError("Слишком большая сумма заказа.")
+        return items
+
+
+class IntegrationOrderResultSerializer(serializers.Serializer):
+    external_id = serializers.UUIDField()
+    revision = serializers.IntegerField(help_text="Ревизия, сохранённая на платформе")
+    result = serializers.ChoiceField(choices=["created", "updated", "ignored"])

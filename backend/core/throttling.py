@@ -37,3 +37,15 @@ class PublicResumeThrottle(AnonRateThrottle):
     """
 
     scope = "resume_public"
+
+
+class IntegrationThrottle(AnonRateThrottle):
+    """
+    Ограничение частоты запросов сервисной интеграции (приём заказов из бота).
+
+    Все запросы приходят с одного IP — сервера бота, а досылка очереди идёт
+    пачкой, поэтому лимит высокий. Задаётся настройкой
+    DEFAULT_THROTTLE_RATES['integration'] (переменная THROTTLE_INTEGRATION).
+    """
+
+    scope = "integration"
