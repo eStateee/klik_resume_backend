@@ -170,6 +170,11 @@ class MarketOrderAdmin(admin.ModelAdmin):
     def has_add_permission(self, request):
         return False
 
+    def has_delete_permission(self, request, obj=None):
+        # Удалённый заказ вернулся бы при следующей правке в боте уже невыданным.
+        # Заодно Django убирает и массовое действие «Удалить выбранные».
+        return False
+
     def save_model(self, request, obj, form, change):
         # Общая логика с API: дата и автор выдачи заполняются вместе с отметкой,
         # а присланные ботом данные формой не перезаписываются

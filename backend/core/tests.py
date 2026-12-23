@@ -2203,6 +2203,19 @@ class MarketAdminTestCase(MarketTestBase):
         self._post(order, is_issued="on")
         self.assertFalse(order.is_issued)
 
+    def test_orders_cannot_be_deleted(self):
+        order = self.make_order()
+        response = self.admin.get(f"/admin/core/marketorder/{order.pk}/delete/")
+        self.assertEqual(response.status_code, 403)
+        response = self.admin.post(f"/admin/core/marketorder/{order.pk}/delete/", {"post": "yes"})
+        self.assertEqual(response.status_code, 403)
+
+        self.assertNotContains(self.admin.get("/admin/core/marketorder/"), "delete_selected")
+        self.admin.post("/admin/core/marketorder/", {
+            "action": "delete_selected", "_selected_action": [order.pk], "post": "yes",
+        })
+        self.assertTrue(MarketOrder.objects.filter(pk=order.pk).exists())
+
     def test_orders_are_not_added_by_hand(self):
         self.assertEqual(self.admin.get("/admin/core/marketorder/add/").status_code, 403)
         self.assertEqual(self.admin.get("/admin/core/marketwave/add/").status_code, 200)
