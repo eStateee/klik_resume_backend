@@ -1910,12 +1910,41 @@ class MarketCountersTestCase(MarketTestBase):
             self.assertEqual(self.client.get(url).status_code, status.HTTP_200_OK)
         return len(queries)
 
+    def test_order_counts_are_limited_to_the_page(self):
+        """Счётчики не должны считаться для всех групп и для count пагинации."""
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+
+        self.make_order()
+        second = Group.objects.create(
+            crm_group_id="g3", branch=self.branch, tutor=self.tutor, name="Группа 2"
+        )
+        self.make_student("s3", "Вера", group=second)
+        self.make_order("s3", issued_days_ago=0)
+
+        pages = []
+        for page in (1, 2):
+            with CaptureQueriesContext(connection) as queries:
+                response = self.client.get(f"/api/groups/?size=1&page={page}")
+            order_sql = [q["sql"] for q in queries if '"core_marketorder"' in q["sql"]]
+            self.assertEqual(len(order_sql), 1)
+            pages.append(response.data["results"][0])
+
+        self.assertEqual(
+            [(p["name"], p["orders_issued_count"], p["orders_total_count"]) for p in pages],
+            [("Группа", 0, 1), ("Группа 2", 1, 1)],
+        )
+
     def test_query_count_does_not_grow(self):
         """Ни список групп, ни страница группы не делают запрос на каждую строку."""
         self.make_wave(days_ago=10)
         self.make_order()
         self.comment(self.anna, "текст")
-        urls = ("/api/groups/", f"/api/groups/{self.group.pk}/orders/")
+        urls = (
+            "/api/groups/",
+            f"/api/groups/{self.group.pk}/orders/",
+            f"/api/groups/{self.group.pk}/",
+        )
         few = [self._query_count(url) for url in urls]
 
         for i in range(15):
@@ -2219,3 +2248,59 @@ class MarketAdminTestCase(MarketTestBase):
     def test_orders_are_not_added_by_hand(self):
         self.assertEqual(self.admin.get("/admin/core/marketorder/add/").status_code, 403)
         self.assertEqual(self.admin.get("/admin/core/marketwave/add/").status_code, 200)
+
+
+class MarketLockTestCase(MarketTestBase):
+    """
+    Заказ меняется только под SELECT ... FOR UPDATE.
+
+    SQLite блокировок строк не знает, и Django молча убирает FOR UPDATE из
+    запроса. Поэтому включаем поддержку и подставляем SQL-комментарий: запрос
+    выполняется на любой базе, а потерянный select_for_update роняет тест.
+    """
+
+    def assertLocksOrder(self, action):
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+
+        marker = "/* FOR UPDATE */"
+        with (
+            patch.object(connection.features, "has_select_for_update", True),
+            patch.object(connection.ops, "for_update_sql", return_value=marker),
+            CaptureQueriesContext(connection) as queries,
+        ):
+            action()
+        statements = [q["sql"] for q in queries]
+        locked = [
+            i for i, sql in enumerate(statements)
+            if marker in sql and 'FROM "core_marketorder"' in sql
+        ]
+        written = [
+            i for i, sql in enumerate(statements) if sql.startswith('UPDATE "core_marketorder"')
+        ]
+        self.assertTrue(written, "Заказ не изменился — проверять нечего")
+        self.assertTrue(locked, "Заказ прочитан без FOR UPDATE")
+        self.assertLess(locked[0], written[0])
+
+    def test_issue_locks_order(self):
+        order = self.make_order()
+        self.assertLocksOrder(lambda: self.issue(order))
+
+    def test_bot_revision_locks_order(self):
+        order = self.make_order()
+        self.assertLocksOrder(lambda: market.upsert_order(order.external_id, {
+            "revision": 2, "bot_order_id": 1, "student_crm_id": "s1", "student_name": "Анна",
+            "ordered_at": order.ordered_at, "is_cancelled": False, "items": [],
+        }))
+
+    def test_admin_issue_locks_order(self):
+        from django.contrib.auth.models import User
+
+        order = self.make_order()
+        User.objects.create_superuser("admin", password="test-only")
+        self.client.credentials()
+        self.client.login(username="admin", password="test-only")
+        self.assertLocksOrder(lambda: self.client.post(
+            f"/admin/core/marketorder/{order.pk}/change/",
+            {"items-TOTAL_FORMS": 0, "items-INITIAL_FORMS": 0, "is_issued": "on"},
+        ))

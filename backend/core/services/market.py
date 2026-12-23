@@ -11,8 +11,7 @@ from collections import defaultdict
 from datetime import datetime, time
 
 from django.db import transaction
-from django.db.models import Count, Exists, IntegerField, OuterRef, Q, Subquery
-from django.db.models.functions import Coalesce
+from django.db.models import Count, Exists, OuterRef, Q
 from django.utils import timezone
 
 from core.models import (
@@ -92,36 +91,34 @@ def comment_is_visible(comment, orders, wave_start):
 # ---------------------------------------------------------------------------
 
 
-def annotate_group_order_counts(groups):
+def attach_group_order_counts(groups):
     """
-    Добавляет к queryset групп orders_total_count и orders_issued_count.
+    Проставляет группам из списка orders_total_count и orders_issued_count.
 
     Считаются дети, а не заказы: ребёнок «выдан», когда выданы все его видимые
-    заказы. Подзапросы, а не join, чтобы не размножить строки под
-    Count(distinct) остальных счётчиков и не делать запрос на каждую группу.
+    заказы. Отдельный запрос только по переданным группам, а не аннотация
+    queryset: в аннотации счётчики попадали в GROUP BY и считались для всех
+    групп сразу, причём ещё раз — для count пагинации.
     """
     orders = visible_orders(current_wave_start()).filter(
         student_crm_id=OuterRef("student_crm_id")
     )
-    with_orders = Student.objects.filter(Exists(orders), group=OuterRef("pk"))
-    fully_issued = with_orders.filter(~Exists(orders.filter(is_issued=False)))
-
-    def count_children(students):
-        return Coalesce(
-            Subquery(
-                students.order_by()
-                .values("group")
-                .annotate(cnt=Count("pk"))
-                .values("cnt"),
-                output_field=IntegerField(),
-            ),
-            0,
+    counts = {
+        row["group"]: row
+        for row in Student.objects.filter(
+            Exists(orders), group__in=[group.pk for group in groups]
         )
-
-    return groups.annotate(
-        orders_total_count=count_children(with_orders),
-        orders_issued_count=count_children(fully_issued),
-    )
+        .order_by()
+        .values("group")
+        .annotate(
+            total=Count("pk"),
+            issued=Count("pk", filter=~Exists(orders.filter(is_issued=False))),
+        )
+    }
+    for group in groups:
+        row = counts.get(group.pk, {"total": 0, "issued": 0})
+        group.orders_total_count = row["total"]
+        group.orders_issued_count = row["issued"]
 
 
 def group_order_rows(group):

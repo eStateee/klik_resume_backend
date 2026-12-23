@@ -102,10 +102,6 @@ class GroupViewSet(viewsets.ReadOnlyModelViewSet):
 
     def get_queryset(self):
         qs = visible_groups(self.request)
-        if getattr(self, 'swagger_fake_view', False):
-            # Генерация схемы не должна требовать базы (текущая волна — запрос)
-            return qs
-
         # Подзапрос: кол-во студентов, у которых есть резюме и ВСЕ они проверены.
         # Условие resumes__isnull=False обязательно: без него студент с
         # is_added=True и без резюме тоже попадал в «проверенные», хотя
@@ -123,11 +119,22 @@ class GroupViewSet(viewsets.ReadOnlyModelViewSet):
             .values('cnt')
         )
 
-        return market.annotate_group_order_counts(qs).annotate(
+        return qs.annotate(
             total_students=Count('students', distinct=True),
             resumes_written_count=Count('students', filter=Q(students__is_added=True), distinct=True),
             resumes_verified_count=Coalesce(Subquery(verified_subq), 0),
         ).order_by('name')
+
+    def paginate_queryset(self, queryset):
+        # Счётчики заказов — одним запросом и только для групп этой страницы
+        page = super().paginate_queryset(queryset)
+        market.attach_group_order_counts(page)
+        return page
+
+    def retrieve(self, request, *args, **kwargs):
+        group = self.get_object()
+        market.attach_group_order_counts([group])
+        return Response(self.get_serializer(group).data)
 
     @extend_schema(
         summary="Получить список групп",
