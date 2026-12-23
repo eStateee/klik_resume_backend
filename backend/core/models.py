@@ -390,3 +390,103 @@ class Employee(models.Model):
         ordering = ["full_name"]
 
 
+class MarketWave(models.Model):
+    """
+    Волна KLiKмаркета. Текущая волна — последняя, чья дата начала уже наступила;
+    от неё зависит, какие выданные заказы ещё показываются (см. core/services/market.py).
+    """
+
+    name = models.CharField(max_length=255, verbose_name="Название")
+    starts_on = models.DateField(verbose_name="Дата начала")
+
+    def __str__(self):
+        return f"{self.name} (с {self.starts_on})"
+
+    class Meta:
+        verbose_name = "Волна маркета"
+        verbose_name_plural = "Волны маркета"
+        ordering = ["-starts_on", "-id"]
+
+
+class MarketOrder(models.Model):
+    """
+    Заказ KLiKмаркета, присланный ботом.
+
+    С учеником связан по student_crm_id, а не внешним ключом: sync_students_remove
+    и sync_groups_remove удаляют учеников, а оплаченный заказ должен остаться.
+    По той же причине заказ может прийти раньше самого ученика.
+    """
+
+    external_id = models.UUIDField(unique=True, verbose_name="Постоянный ID заказа")
+    bot_order_id = models.PositiveBigIntegerField(verbose_name="Номер заказа в боте")
+    revision = models.PositiveBigIntegerField(verbose_name="Ревизия")
+    student_crm_id = models.CharField(max_length=100, verbose_name="ID ученика из CRM")
+    student_name = models.CharField(
+        max_length=255, blank=True, verbose_name="ФИО ученика на момент заказа"
+    )
+    ordered_at = models.DateTimeField(verbose_name="Дата заказа")
+    total_sum = models.PositiveBigIntegerField(default=0, verbose_name="Сумма")
+    is_cancelled = models.BooleanField(default=False, verbose_name="Отменён")
+    is_issued = models.BooleanField(default=False, verbose_name="Выдан")
+    issued_at = models.DateTimeField(null=True, blank=True, verbose_name="Дата выдачи")
+    # Имя и роль текстом, а не ссылкой: запись о выдаче должна пережить
+    # удаление сотрудника.
+    issued_by_name = models.CharField(max_length=255, blank=True, verbose_name="Кто выдал")
+    issued_by_role = models.CharField(max_length=50, blank=True, verbose_name="Роль выдавшего")
+    created_at = models.DateTimeField(auto_now_add=True, verbose_name="Получен платформой")
+    updated_at = models.DateTimeField(auto_now=True, verbose_name="Обновлён")
+
+    def __str__(self):
+        return f"Заказ №{self.bot_order_id}: {self.student_name or self.student_crm_id}"
+
+    class Meta:
+        verbose_name = "Заказ маркета"
+        verbose_name_plural = "Заказы маркета"
+        ordering = ["-ordered_at", "-id"]
+        indexes = [
+            models.Index(fields=["student_crm_id"], name="marketorder_student_idx"),
+        ]
+
+
+class MarketOrderItem(models.Model):
+    order = models.ForeignKey(
+        MarketOrder, on_delete=models.CASCADE, verbose_name="Заказ", related_name="items"
+    )
+    product_name = models.CharField(max_length=255, verbose_name="Товар")
+    quantity = models.PositiveIntegerField(verbose_name="Количество")
+    price = models.PositiveIntegerField(verbose_name="Цена на момент заказа")
+
+    @property
+    def total_price(self):
+        return self.quantity * self.price
+
+    def __str__(self):
+        return f"{self.product_name} × {self.quantity}"
+
+    class Meta:
+        verbose_name = "Товар в заказе"
+        verbose_name_plural = "Товары в заказе"
+        ordering = ["id"]
+
+
+class MarketComment(models.Model):
+    """
+    Комментарий сотрудника к заказам ученика — один на ребёнка.
+    Связь по student_crm_id — по той же причине, что и у MarketOrder.
+    """
+
+    student_crm_id = models.CharField(
+        max_length=100, unique=True, verbose_name="ID ученика из CRM"
+    )
+    text = models.TextField(blank=True, verbose_name="Текст комментария")
+    author_name = models.CharField(max_length=255, blank=True, verbose_name="Автор")
+    author_role = models.CharField(max_length=50, blank=True, verbose_name="Роль автора")
+    updated_at = models.DateTimeField(auto_now=True, verbose_name="Обновлено")
+
+    def __str__(self):
+        return f"Комментарий к заказам: {self.student_crm_id}"
+
+    class Meta:
+        verbose_name = "Комментарий к заказам"
+        verbose_name_plural = "Комментарии к заказам"
+        ordering = ["-updated_at"]
