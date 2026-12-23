@@ -1,4 +1,5 @@
-from datetime import timedelta
+import uuid
+from datetime import datetime, timedelta
 from unittest.mock import patch
 from django.test import TestCase, override_settings
 from django.core.cache import cache
@@ -11,7 +12,9 @@ from rest_framework import status
 from core.models import (
     Branch, Location, Manager, TutorProfile, Group, Employee,
     Student, Resume, ParentReview, normalize_phone,
+    MarketComment, MarketOrder, MarketOrderItem, MarketWave,
 )
+from core.services import market
 from core.serializers import CustomTokenObtainPairSerializer
 from rest_framework_simplejwt.tokens import AccessToken
 
@@ -1485,3 +1488,721 @@ class TutorAccessSyncTestCase(TestCase):
         self.assertIsNotNone(tm)
         # Срок действия должен быть дальше, чем просто now + 7 дней, так как целевой период в будущем
         self.assertGreater(tm.expires_at, timezone.now() + timedelta(days=10))
+
+
+class MarketTestBase(TestCase):
+    """Общие данные для тестов заказов KLiKмаркета."""
+
+    TOKEN = "test-service-token"
+
+    def setUp(self):
+        cache.clear()
+        self.branch = Branch.objects.create(name="Минск", branch_crm_id=1)
+        self.other_branch = Branch.objects.create(name="Гомель", branch_crm_id=2)
+        self.tutor = TutorProfile.objects.create(
+            tutor_name="Тьютор", phone_number="375291111111", branch=self.branch
+        )
+        self.other_tutor = TutorProfile.objects.create(
+            tutor_name="Чужой тьютор", phone_number="375292222222", branch=self.other_branch
+        )
+        self.group = Group.objects.create(
+            crm_group_id="g1", branch=self.branch, tutor=self.tutor, name="Группа"
+        )
+        self.other_group = Group.objects.create(
+            crm_group_id="g2", branch=self.other_branch, tutor=self.other_tutor, name="Чужая"
+        )
+        self.anna = self.make_student("s1", "Анна")
+        self.boris = self.make_student("s2", "Борис")
+        self.client = APIClient()
+        self.login("375291111111")
+
+    def tearDown(self):
+        cache.clear()
+
+    def make_student(self, crm_id, name, group=None, branch=None):
+        group = group or self.group
+        return Student.objects.create(
+            student_crm_id=crm_id, student_name=name, group=group,
+            branch=branch or group.branch,
+        )
+
+    def login(self, phone):
+        token = CustomTokenObtainPairSerializer().validate({"phone_number": phone})["access"]
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {token}")
+
+    def login_manager(self, phone="375293333333", branch=None, is_senior=False):
+        location = Location.objects.create(name="Локация", branch=branch or self.branch)
+        Manager.objects.create(
+            name="Менеджер", phone=phone, location=location, is_senior=is_senior
+        )
+        self.login(phone)
+
+    def make_order(self, crm_id="s1", days_ago=0, issued_days_ago=None, **fields):
+        """Заказ на 150 кликоинов, оформленный days_ago дней назад."""
+        now = timezone.now()
+        if issued_days_ago is not None:
+            fields.update(is_issued=True, issued_at=now - timedelta(days=issued_days_ago))
+        order = MarketOrder.objects.create(
+            external_id=uuid.uuid4(), bot_order_id=1, revision=1, student_crm_id=crm_id,
+            ordered_at=now - timedelta(days=days_ago), total_sum=150, **fields,
+        )
+        MarketOrderItem.objects.create(
+            order=order, product_name="Мышь", quantity=1, price=150
+        )
+        return order
+
+    def make_wave(self, days_ago):
+        return MarketWave.objects.create(
+            name="Волна", starts_on=timezone.localdate() - timedelta(days=days_ago)
+        )
+
+    def group_row(self, group=None):
+        response = self.client.get(f"/api/groups/{(group or self.group).pk}/")
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        return response.data
+
+    def orders(self, group=None):
+        response = self.client.get(f"/api/groups/{(group or self.group).pk}/orders/")
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        return response.json()
+
+    def assertCounts(self, issued, total, group=None):
+        """Счётчики детали, списка групп и страницы группы должны совпадать."""
+        group = group or self.group
+        row = self.group_row(group)
+        self.assertEqual((row["orders_issued_count"], row["orders_total_count"]), (issued, total))
+
+        listed = {
+            item["id"]: item for item in self.client.get("/api/groups/").data["results"]
+        }[group.pk]
+        self.assertEqual(
+            (listed["orders_issued_count"], listed["orders_total_count"]), (issued, total)
+        )
+
+        children = self.orders(group)
+        self.assertEqual(len(children), total)
+        self.assertEqual(sum(child["is_issued"] for child in children), issued)
+
+    def issue(self, order, is_issued=True):
+        return self.client.patch(
+            f"/api/orders/{order.pk}/", {"is_issued": is_issued}, format="json"
+        )
+
+    def comment(self, student, text):
+        return self.client.patch(
+            f"/api/clients/{student.pk}/order-comment/", {"comment": text}, format="json"
+        )
+
+
+@override_settings(BOT_SERVICE_TOKEN=MarketTestBase.TOKEN)
+class MarketIntegrationTestCase(MarketTestBase):
+    """PUT /api/integration/orders/{external_id}/ — приём заказов от бота."""
+
+    def setUp(self):
+        super().setUp()
+        self.external_id = uuid.uuid4()
+        self.bot = APIClient()
+
+    def payload(self, **fields):
+        return {
+            "revision": 1,
+            "bot_order_id": 45,
+            "student_crm_id": "s1",
+            "student_name": "Анна",
+            "ordered_at": "2026-12-20T15:04:00+03:00",
+            "is_cancelled": False,
+            "items": [{"product_name": "Рюкзак-мешок", "quantity": 2, "price": 150}],
+            **fields,
+        }
+
+    def put(self, token=MarketTestBase.TOKEN, external_id=None, **fields):
+        headers = {} if token is None else {"X-Service-Token": token}
+        return self.bot.put(
+            f"/api/integration/orders/{external_id or self.external_id}/",
+            self.payload(**fields), format="json", headers=headers,
+        )
+
+    def order(self):
+        return MarketOrder.objects.get(external_id=self.external_id)
+
+    def test_create_order(self):
+        response = self.put()
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        order = self.order()
+        self.assertEqual(order.total_sum, 300)
+        self.assertEqual(order.bot_order_id, 45)
+        self.assertEqual(order.ordered_at, datetime.fromisoformat("2026-12-20T15:04:00+03:00"))
+        self.assertFalse(order.is_issued)
+        self.assertEqual(order.items.get().product_name, "Рюкзак-мешок")
+
+    def test_sum_from_request_is_ignored(self):
+        self.put(total_sum=1)
+        self.assertEqual(self.order().total_sum, 300)
+
+    def test_token_is_required(self):
+        for token in (None, "", "wrong", "токен"):
+            with self.subTest(token=token):
+                headers = {} if token is None else {
+                    "X-Service-Token": token.encode().decode("latin-1")
+                }
+                response = self.bot.put(
+                    f"/api/integration/orders/{self.external_id}/",
+                    self.payload(), format="json", headers=headers,
+                )
+                self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+        self.assertFalse(MarketOrder.objects.exists())
+
+    def test_empty_token_in_settings_always_rejects(self):
+        with override_settings(BOT_SERVICE_TOKEN=""):
+            for token in (None, "", self.TOKEN):
+                with self.subTest(token=token):
+                    self.assertEqual(self.put(token=token).status_code, status.HTTP_403_FORBIDDEN)
+        self.assertFalse(MarketOrder.objects.exists())
+
+    def test_staff_jwt_does_not_replace_service_token(self):
+        self.bot = self.client
+        self.assertEqual(self.put(token=None).status_code, status.HTTP_403_FORBIDDEN)
+
+    def test_only_put_is_allowed(self):
+        response = self.bot.get(
+            f"/api/integration/orders/{self.external_id}/",
+            headers={"X-Service-Token": self.TOKEN},
+        )
+        self.assertEqual(response.status_code, status.HTTP_405_METHOD_NOT_ALLOWED)
+
+    def test_repeat_is_idempotent(self):
+        self.put()
+        item_id = self.order().items.get().pk
+        response = self.put()
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data["result"], "ignored")
+        self.assertEqual(MarketOrder.objects.count(), 1)
+        self.assertEqual(self.order().items.get().pk, item_id)
+
+    def test_new_revision_replaces_items_and_keeps_issue(self):
+        self.put()
+        self.issue(self.order())
+        issued_at = self.order().issued_at
+
+        response = self.put(
+            revision=2,
+            items=[
+                {"product_name": "Мышь", "quantity": 1, "price": 100},
+                {"product_name": "Ручка", "quantity": 3, "price": 5},
+            ],
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data["result"], "updated")
+        order = self.order()
+        self.assertEqual(order.revision, 2)
+        self.assertEqual(order.total_sum, 115)
+        self.assertEqual(
+            list(order.items.values_list("product_name", flat=True)), ["Мышь", "Ручка"]
+        )
+        self.assertTrue(order.is_issued)
+        self.assertEqual(order.issued_at, issued_at)
+        self.assertEqual(order.issued_by_name, "Тьютор")
+
+    def test_old_revision_changes_nothing(self):
+        self.put(revision=3)
+        response = self.put(revision=2, is_cancelled=True, items=[])
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        order = self.order()
+        self.assertEqual(order.revision, 3)
+        self.assertFalse(order.is_cancelled)
+        self.assertEqual(order.items.count(), 1)
+        self.assertEqual(order.total_sum, 300)
+
+    def test_cancelled_order_disappears_but_stays_in_database(self):
+        self.put()
+        self.assertCounts(0, 1)
+        self.assertEqual(
+            self.put(revision=2, is_cancelled=True, items=[]).status_code, status.HTTP_200_OK
+        )
+        self.assertCounts(0, 0)
+        self.assertTrue(self.order().is_cancelled)
+
+    def test_lost_insert_race_does_not_duplicate_or_fail(self):
+        """
+        Параллельный запрос вставил заказ между нашими SELECT и INSERT:
+        первый get() его «не видит», INSERT упирается в уникальный индекс.
+        """
+        from django.db.models import QuerySet
+
+        for revision, expected, name in ((2, "updated", "Мышь"), (1, "ignored", "Рюкзак-мешок")):
+            with self.subTest(revision=revision):
+                MarketOrder.objects.all().delete()
+                self.put(revision=1)
+                original_get = QuerySet.get
+                missed = []
+
+                def racing_get(queryset, *args, **kwargs):
+                    if queryset.model is MarketOrder and not missed:
+                        missed.append(True)
+                        raise MarketOrder.DoesNotExist
+                    return original_get(queryset, *args, **kwargs)
+
+                with patch.object(QuerySet, "get", racing_get):
+                    response = self.put(
+                        revision=revision,
+                        items=[{"product_name": "Мышь", "quantity": 1, "price": 100}],
+                    )
+                self.assertTrue(missed)
+                self.assertEqual(response.status_code, status.HTTP_200_OK)
+                self.assertEqual(response.data["result"], expected)
+                self.assertEqual(self.order().items.get().product_name, name)
+
+    def test_failed_replace_rolls_back(self):
+        self.put()
+        with patch.object(MarketOrderItem.objects, "bulk_create", side_effect=RuntimeError):
+            with self.assertRaises(RuntimeError):
+                self.put(revision=2, items=[])
+        self.assertEqual(self.order().revision, 1)
+        self.assertEqual(self.order().items.count(), 1)
+
+    def test_invalid_payload_is_rejected(self):
+        item = {"product_name": "Мышь", "quantity": 1, "price": 1}
+        for fields in (
+            {"revision": None},
+            {"revision": 2**63},
+            {"student_crm_id": ""},
+            {"ordered_at": "вчера"},
+            {"is_cancelled": None},
+            {"items": None},
+            {"items": [{**item, "quantity": 0}]},
+            {"items": [{**item, "price": -1}]},
+            {"items": [{**item, "price": 2**31}]},
+            {"items": [{**item, "quantity": 2**31 - 1, "price": 2**31 - 1}] * 3},
+        ):
+            with self.subTest(fields=fields):
+                self.assertEqual(self.put(**fields).status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertFalse(MarketOrder.objects.exists())
+
+    def test_order_of_unknown_student_waits_for_sync(self):
+        self.assertEqual(
+            self.put(student_crm_id="later").status_code, status.HTTP_201_CREATED
+        )
+        self.assertCounts(0, 0)
+        self.make_student("later", "Поздний")
+        self.assertCounts(0, 1)
+
+    def test_requests_are_throttled_separately(self):
+        from core.throttling import IntegrationThrottle
+
+        with patch.object(IntegrationThrottle, "THROTTLE_RATES", {"integration": "3/min"}):
+            statuses = [self.put().status_code for _ in range(4)]
+        self.assertEqual(statuses, [201, 200, 200, 429])
+
+
+class MarketCountersTestCase(MarketTestBase):
+    """Счётчики и список заказов: считаются дети, правило видимости общее."""
+
+    def test_no_orders(self):
+        self.assertCounts(0, 0)
+
+    def test_child_is_issued_only_when_all_orders_are(self):
+        first, second = self.make_order(), self.make_order()
+        self.make_order("s2")
+        self.assertCounts(0, 2)
+        self.issue(first)
+        self.assertCounts(0, 2)
+        self.issue(second)
+        self.assertCounts(1, 2)
+
+    def test_cancelled_order_does_not_count(self):
+        self.make_order(issued_days_ago=0)
+        self.make_order(is_cancelled=True)
+        self.make_order("s2", is_cancelled=True)
+        self.assertCounts(1, 1)
+
+    def test_existing_counters_are_not_distorted(self):
+        for _ in range(3):
+            self.make_order()
+        Student.objects.filter(pk=self.anna.pk).update(is_added=True)
+        Resume.objects.create(student=self.anna, content="a", is_verified=True)
+        Resume.objects.create(student=self.anna, content="b", is_verified=True)
+        row = self.group_row()
+        self.assertEqual(row["total_students"], 2)
+        self.assertEqual(row["resumes_written_count"], 1)
+        self.assertEqual(row["resumes_verified_count"], 1)
+        self.assertEqual(row["orders_total_count"], 1)
+
+    def test_new_wave_hides_only_issued_orders(self):
+        self.make_order("s1", days_ago=30, issued_days_ago=20)
+        self.make_order("s2", days_ago=30)
+        self.assertCounts(1, 2)
+        self.make_wave(days_ago=10)
+        self.assertCounts(0, 1)
+        self.assertEqual(self.orders()[0]["student_crm_id"], "s2")
+
+    def test_old_order_issued_in_new_wave_raises_counter(self):
+        self.make_wave(days_ago=10)
+        old = self.make_order("s1", days_ago=30)
+        self.make_order("s2", days_ago=1)
+        self.assertCounts(0, 2)
+        self.issue(old)
+        self.assertCounts(1, 2)
+
+    def test_hidden_old_order_does_not_block_child(self):
+        self.make_wave(days_ago=10)
+        self.make_order(days_ago=30, issued_days_ago=20)
+        current = self.make_order(days_ago=1)
+        self.issue(current)
+        self.assertCounts(1, 1)
+        self.assertEqual([o["id"] for o in self.orders()[0]["orders"]], [current.pk])
+
+    def test_future_wave_is_not_current(self):
+        self.make_order(days_ago=5, issued_days_ago=5)
+        self.make_wave(days_ago=-1)
+        self.assertIsNone(market.current_wave_start())
+        self.assertCounts(1, 1)
+
+    def test_latest_started_wave_is_current(self):
+        for days_ago in (10, 40, -5):
+            self.make_wave(days_ago)
+        start = market.current_wave_start()
+        self.assertEqual(
+            timezone.localtime(start).date(), timezone.localdate() - timedelta(days=10)
+        )
+        # Полночь по Минску, а не по UTC
+        self.assertEqual(timezone.localtime(start).hour, 0)
+
+    def test_order_exactly_at_wave_start_belongs_to_wave(self):
+        self.make_wave(days_ago=10)
+        start = market.current_wave_start()
+        inside, before = self.make_order("s1"), self.make_order("s2")
+        MarketOrder.objects.filter(pk=inside.pk).update(
+            is_issued=True, ordered_at=start, issued_at=start - timedelta(days=1)
+        )
+        MarketOrder.objects.filter(pk=before.pk).update(
+            is_issued=True, ordered_at=start - timedelta(microseconds=1),
+            issued_at=start - timedelta(microseconds=1),
+        )
+        self.assertCounts(1, 1)
+
+    def test_deleted_student_keeps_order_and_returning_one_picks_it_up(self):
+        order = self.make_order()
+        self.comment(self.anna, "половина")
+        self.group.delete()  # каскадом удаляет учеников, как sync_groups_remove
+        self.assertFalse(Student.objects.filter(student_crm_id="s1").exists())
+        self.assertTrue(MarketOrder.objects.filter(pk=order.pk).exists())
+
+        self.group = Group.objects.create(
+            crm_group_id="g3", branch=self.branch, tutor=self.tutor, name="Новая"
+        )
+        self.make_student("s1", "Анна")
+        self.assertCounts(0, 1)
+        self.assertEqual(self.orders()[0]["comment"], "половина")
+
+    def test_order_follows_student_to_another_group(self):
+        self.make_order()
+        self.anna.group = self.other_group
+        self.anna.save()
+        self.assertCounts(0, 0)
+        self.login_manager(is_senior=True)
+        self.assertCounts(0, 1, group=self.other_group)
+
+    def _query_count(self, url):
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+
+        with CaptureQueriesContext(connection) as queries:
+            self.assertEqual(self.client.get(url).status_code, status.HTTP_200_OK)
+        return len(queries)
+
+    def test_query_count_does_not_grow(self):
+        """Ни список групп, ни страница группы не делают запрос на каждую строку."""
+        self.make_wave(days_ago=10)
+        self.make_order()
+        self.comment(self.anna, "текст")
+        urls = ("/api/groups/", f"/api/groups/{self.group.pk}/orders/")
+        few = [self._query_count(url) for url in urls]
+
+        for i in range(15):
+            group = Group.objects.create(
+                crm_group_id=f"n{i}", branch=self.branch, tutor=self.tutor, name=f"Группа {i}"
+            )
+            self.make_student(f"n{i}", f"Ученик {i}", group=group)
+            self.make_student(f"m{i}", f"Ученик {i}")
+            for crm_id in (f"n{i}", f"m{i}"):
+                self.make_order(crm_id)
+                self.make_order(crm_id)
+                MarketComment.objects.create(student_crm_id=crm_id, text="x")
+
+        self.assertEqual([self._query_count(url) for url in urls], few)
+        self.assertEqual(len(self.client.get(urls[0]).data["results"]), 16)
+        self.assertEqual(len(self.orders()), 16)
+
+
+class MarketGroupOrdersTestCase(MarketTestBase):
+    """GET /api/groups/{id}/orders/, отметка выдачи и комментарий."""
+
+    def test_response_format(self):
+        issued = self.make_order(days_ago=3, issued_days_ago=1)
+        pending = self.make_order(days_ago=1)
+        MarketOrderItem.objects.create(
+            order=pending, product_name="Ручка", quantity=3, price=10
+        )
+        self.comment(self.anna, "остальное позже")
+
+        def local(value):
+            return timezone.localtime(value).isoformat()
+
+        mouse = {"product_name": "Мышь", "quantity": 1, "price": 150, "total_price": 150}
+        self.assertEqual(self.orders(), [{
+            "student": self.anna.pk,
+            "student_crm_id": "s1",
+            "student_name": "Анна",
+            "total_sum": 300,
+            "is_issued": False,
+            "comment": "остальное позже",
+            "orders": [
+                {
+                    "id": issued.pk, "ordered_at": local(issued.ordered_at), "total_sum": 150,
+                    "is_issued": True, "issued_at": local(issued.issued_at), "items": [mouse],
+                },
+                {
+                    "id": pending.pk, "ordered_at": local(pending.ordered_at), "total_sum": 150,
+                    "is_issued": False, "issued_at": None,
+                    "items": [mouse, {
+                        "product_name": "Ручка", "quantity": 3, "price": 10, "total_price": 30,
+                    }],
+                },
+            ],
+        }])
+
+    def test_children_sorted_by_name_and_without_comment(self):
+        self.make_order("s2")
+        self.make_order("s1")
+        rows = self.orders()
+        self.assertEqual([row["student_name"] for row in rows], ["Анна", "Борис"])
+        self.assertEqual(rows[0]["comment"], "")
+
+    def test_issue_and_revert(self):
+        order = self.make_order()
+        response = self.issue(order)
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.json(), self.orders()[0]["orders"][0])
+        order.refresh_from_db()
+        self.assertTrue(order.is_issued)
+        self.assertEqual((order.issued_by_name, order.issued_by_role), ("Тьютор", "Тьютор"))
+        issued_at = order.issued_at
+        self.assertIsNotNone(issued_at)
+
+        # Повторная отметка другим сотрудником ничего не сдвигает
+        self.login_manager()
+        self.issue(order)
+        order.refresh_from_db()
+        self.assertEqual(order.issued_at, issued_at)
+        self.assertEqual(order.issued_by_name, "Тьютор")
+
+        response = self.issue(order, False)
+        self.assertFalse(response.data["is_issued"])
+        order.refresh_from_db()
+        self.assertIsNone(order.issued_at)
+        self.assertEqual((order.issued_by_name, order.issued_by_role), ("", ""))
+
+    def test_issue_survives_staff_removal(self):
+        order = self.make_order()
+        self.issue(order)
+        self.tutor.delete()
+        order.refresh_from_db()
+        self.assertTrue(order.is_issued)
+        self.assertEqual(order.issued_by_name, "Тьютор")
+
+    def test_only_is_issued_is_accepted(self):
+        order = self.make_order()
+        url = f"/api/orders/{order.pk}/"
+        for body in ({}, {"is_issued": None}, {"total_sum": 1}):
+            with self.subTest(body=body):
+                response = self.client.patch(url, body, format="json")
+                self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+
+        self.client.patch(
+            url, {"is_issued": True, "total_sum": 1, "is_cancelled": True}, format="json"
+        )
+        order.refresh_from_db()
+        self.assertTrue(order.is_issued)
+        self.assertEqual(order.total_sum, 150)
+        self.assertFalse(order.is_cancelled)
+
+        for method in (self.client.put, self.client.get, self.client.delete):
+            self.assertEqual(method(url).status_code, status.HTTP_405_METHOD_NOT_ALLOWED)
+
+    def test_cancelled_order_cannot_be_issued(self):
+        order = self.make_order(is_cancelled=True)
+        self.assertEqual(self.issue(order).status_code, status.HTTP_404_NOT_FOUND)
+        order.refresh_from_db()
+        self.assertFalse(order.is_issued)
+
+    def test_comment_is_one_per_child_and_can_be_erased(self):
+        self.make_order()
+        response = self.comment(self.anna, "первый")
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data, {"student": self.anna.pk, "comment": "первый"})
+        self.login_manager()
+        self.comment(self.anna, "второй")
+        saved = MarketComment.objects.get()
+        self.assertEqual((saved.text, saved.author_name), ("второй", "Менеджер"))
+        self.assertEqual(self.orders()[0]["comment"], "второй")
+
+        self.assertEqual(self.comment(self.anna, "").status_code, status.HTTP_200_OK)
+        self.assertEqual(self.orders()[0]["comment"], "")
+
+    def test_comment_validation(self):
+        self.assertEqual(self.comment(self.anna, "я" * 1000).status_code, status.HTTP_200_OK)
+        url = f"/api/clients/{self.anna.pk}/order-comment/"
+        for body in ({"comment": "я" * 1001}, {"comment": None}, {}):
+            response = self.client.patch(url, body, format="json")
+            self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_old_comment_lives_while_old_order_is_visible(self):
+        old = self.make_order(days_ago=30)
+        self.make_order(days_ago=1)
+        self.comment(self.anna, "старый")
+        MarketComment.objects.update(updated_at=timezone.now() - timedelta(days=25))
+        self.make_wave(days_ago=10)
+        self.assertEqual(self.orders()[0]["comment"], "старый")
+
+        # Старый заказ выдан ещё в прошлой волне — остался только новый
+        MarketOrder.objects.filter(pk=old.pk).update(
+            is_issued=True, issued_at=timezone.now() - timedelta(days=20)
+        )
+        self.assertEqual(self.orders()[0]["comment"], "")
+
+        self.comment(self.anna, "новый")
+        self.assertEqual(self.orders()[0]["comment"], "новый")
+
+
+class MarketAccessTestCase(MarketTestBase):
+    """Чужие заказы и комментарии не видны и не меняются — 404."""
+
+    def setUp(self):
+        super().setUp()
+        self.stranger = self.make_student("x1", "Чужой", group=self.other_group)
+        self.foreign_order = self.make_order("x1")
+
+    def assertForeign(self, expected):
+        self.assertEqual(
+            self.client.get(f"/api/groups/{self.other_group.pk}/orders/").status_code, expected
+        )
+        self.assertEqual(self.issue(self.foreign_order).status_code, expected)
+        self.assertEqual(self.comment(self.stranger, "текст").status_code, expected)
+        self.foreign_order.refresh_from_db()
+        allowed = expected == status.HTTP_200_OK
+        self.assertEqual(self.foreign_order.is_issued, allowed)
+        self.assertEqual(MarketComment.objects.exists(), allowed)
+
+    def test_tutor(self):
+        self.assertForeign(status.HTTP_404_NOT_FOUND)
+
+    def test_manager_of_another_branch(self):
+        self.login_manager()
+        self.assertForeign(status.HTTP_404_NOT_FOUND)
+
+    def test_manager_of_the_branch(self):
+        self.login_manager(branch=self.other_branch)
+        self.assertForeign(status.HTTP_200_OK)
+
+    def test_senior_manager(self):
+        self.login_manager(is_senior=True)
+        self.assertForeign(status.HTTP_200_OK)
+
+    def test_senior_tutor(self):
+        TutorProfile.objects.filter(pk=self.tutor.pk).update(is_senior=True)
+        self.login("375291111111")
+        self.assertForeign(status.HTTP_200_OK)
+
+    def test_anonymous(self):
+        self.client.credentials()
+        self.assertForeign(status.HTTP_401_UNAUTHORIZED)
+
+    def test_order_without_student_is_not_found(self):
+        self.login_manager(is_senior=True)
+        self.assertEqual(
+            self.issue(self.make_order("ghost")).status_code, status.HTTP_404_NOT_FOUND
+        )
+
+    def test_manager_can_issue_to_child_from_another_branch_in_own_group(self):
+        """
+        Филиал ученика в CRM может отличаться от филиала группы. Кто видит
+        ребёнка на странице группы, тот может отметить выдачу и написать
+        комментарий.
+        """
+        guest = self.make_student("s9", "Гость", branch=self.other_branch)
+        order = self.make_order("s9")
+        self.login_manager()
+        self.assertCounts(0, 1)
+        self.assertEqual(self.issue(order).status_code, status.HTTP_200_OK)
+        self.assertEqual(self.comment(guest, "ок").status_code, status.HTTP_200_OK)
+        self.assertCounts(1, 1)
+
+    def test_non_numeric_ids_are_not_found(self):
+        for url, body in (
+            ("/api/orders/abc/", {"is_issued": True}),
+            ("/api/clients/abc/order-comment/", {"comment": "x"}),
+        ):
+            self.assertEqual(
+                self.client.patch(url, body, format="json").status_code,
+                status.HTTP_404_NOT_FOUND,
+            )
+
+
+class MarketAdminTestCase(MarketTestBase):
+    """Админка: фильтр по волне, состав только для чтения, отметка выдачи."""
+
+    def setUp(self):
+        super().setUp()
+        from django.contrib.auth.models import User
+        from django.test import Client
+
+        User.objects.create_superuser("admin", password="test-only")
+        self.admin = Client()
+        self.assertTrue(self.admin.login(username="admin", password="test-only"))
+
+    def _listed(self, **params):
+        response = self.admin.get("/admin/core/marketorder/", params)
+        self.assertEqual(response.status_code, 200)
+        return set(response.context["cl"].queryset.values_list("pk", flat=True))
+
+    def test_filters(self):
+        old_wave, new_wave = self.make_wave(40), self.make_wave(10)
+        before = self.make_order(days_ago=50, student_name="Анна")
+        old = self.make_order(days_ago=20, issued_days_ago=1)
+        new = self.make_order(days_ago=1, is_cancelled=True)
+        self.assertEqual(self._listed(), {before.pk, old.pk, new.pk})
+        self.assertEqual(self._listed(wave=old_wave.pk), {old.pk})
+        self.assertEqual(self._listed(wave=new_wave.pk), {new.pk})
+        self.assertEqual(self._listed(is_issued__exact=1), {old.pk})
+        self.assertEqual(self._listed(is_cancelled__exact=1), {new.pk})
+        self.assertEqual(self._listed(q="Анна"), {before.pk})
+
+    def _post(self, order, **fields):
+        url = f"/admin/core/marketorder/{order.pk}/change/"
+        self.assertEqual(self.admin.get(url).status_code, 200)
+        response = self.admin.post(url, {
+            "items-TOTAL_FORMS": 0, "items-INITIAL_FORMS": 0, **fields,
+        })
+        self.assertEqual(response.status_code, 302)
+        order.refresh_from_db()
+
+    def test_only_issue_is_editable(self):
+        order = self.make_order()
+        self._post(order, is_issued="on", total_sum=1, student_crm_id="hack")
+        self.assertTrue(order.is_issued)
+        self.assertIsNotNone(order.issued_at)
+        self.assertEqual(order.issued_by_name, "admin")
+        self.assertEqual((order.total_sum, order.student_crm_id), (150, "s1"))
+
+        self._post(order)
+        self.assertFalse(order.is_issued)
+        self.assertIsNone(order.issued_at)
+
+    def test_cancelled_order_is_read_only(self):
+        order = self.make_order(is_cancelled=True)
+        self._post(order, is_issued="on")
+        self.assertFalse(order.is_issued)
+
+    def test_orders_are_not_added_by_hand(self):
+        self.assertEqual(self.admin.get("/admin/core/marketorder/add/").status_code, 403)
+        self.assertEqual(self.admin.get("/admin/core/marketwave/add/").status_code, 200)
