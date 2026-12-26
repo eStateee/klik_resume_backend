@@ -157,6 +157,8 @@ REST_FRAMEWORK = {
         'review': os.environ.get('THROTTLE_REVIEW', '20/hour'),
         # Публичное получение последнего одобренного резюме (мини-приложение бота).
         'resume_public': os.environ.get('THROTTLE_RESUME_PUBLIC', '300/min'),
+        # Приём заказов маркета от веб-сервиса бота.
+        'integration': os.environ.get('THROTTLE_INTEGRATION', '300/min'),
     },
     # За nginx REMOTE_ADDR — это адрес прокси, поэтому клиента для троттлинга
     # определяем по последнему адресу в X-Forwarded-For.
@@ -218,6 +220,10 @@ CRM_LOOKAHEAD_WEEKS = int(os.environ.get('CRM_LOOKAHEAD_WEEKS', 2))
 # Длина «дальнего» окна в неделях. Захватываем столько полных недель
 # ПН–ВС после сдвига LOOKAHEAD_WEEKS.
 CRM_WINDOW_WEEKS = int(os.environ.get('CRM_WINDOW_WEEKS', 1))
+
+# Общий секрет с веб-сервисом Telegram-бота (заголовок X-Service-Token).
+# Пустое значение закрывает интеграцию полностью.
+BOT_SERVICE_TOKEN = os.environ.get('BOT_SERVICE_TOKEN', '').strip()
 
 # Логирование: без явной конфигурации сообщения логгеров 'core' и 'app_resume'
 # уходили в lastResort-обработчик и терялись всё, что ниже WARNING.
